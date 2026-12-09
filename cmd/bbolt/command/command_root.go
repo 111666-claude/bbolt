@@ -35,6 +35,7 @@ func NewRootCommand() *cobra.Command {
 		newPageCommand(),
 		newBenchCommand(),
 		newGetCommand(),
+		newRestoreManifestCommand(),
 	)
 
 	return rootCmd

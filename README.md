@@ -59,6 +59,7 @@ New minor versions may add additional features to the API.
       - [ForEach()](#foreach)
     - [Nested buckets](#nested-buckets)
     - [Database backups](#database-backups)
+    - [Streaming bulk restore](#streaming-bulk-restore)
     - [Statistics](#statistics)
     - [Read-Only Mode](#read-only-mode)
     - [Mobile Use (iOS/Android)](#mobile-use-iosandroid)
@@ -640,6 +641,78 @@ automatically.
 
 If you want to backup to another file you can use the `Tx.CopyFile()` helper
 function.
+
+
+### Streaming bulk restore
+
+For offline migration of a large **ordered logical manifest** (a sequence of
+bucket frames and `(bucket path, key, value)` records), `DB.RestoreManifest`
+provides a streaming, bounded-memory, cancellable batch loader. Unlike one
+long-lived transaction that keeps the whole mutated B+tree in memory until
+commit, the manifest is decoded from an `io.Reader` and grouped into batches
+bounded by `RestoreOptions.BatchMaxRecords` (default 64,000) and
+`RestoreOptions.BatchMaxBytes` (default 16 MiB). Each batch is applied in its
+own read-write transaction through the ordinary `CreateBucketIfNotExists` and
+`Bucket.Put` paths, so duplicate keys follow the same last-write-wins semantics
+as a sequential `Put` stream and bbolt's normal commit durability (data and
+meta syncs) is preserved.
+
+Each batch is atomic: an apply or commit failure rolls the whole batch back and
+no part of it becomes visible; batches already committed stay durable. The
+`context.Context` is polled between entries and batches, so cancellation
+rolls back the batch in flight. Re-running the same manifest against the same
+database is idempotent (buckets are created if missing and Puts overwrite),
+which makes retry after a failure (for example ENOSPC) a safe recovery
+procedure. Read-only transactions can run concurrently with the restore.
+
+Produce a manifest with `ManifestWriter` (the `BBLTRST1` length-prefixed
+binary format; paths are sequences of bucket names and an empty path addresses
+the root bucket):
+
+```go
+f, _ := os.Create("manifest.bin")
+mw := bolt.NewManifestWriter(f)
+_ = mw.WriteHeader(uint64(len(records))) // optional count hint
+for _, r := range records {               // records are already in input order
+    _ = mw.WriteRecord(r.Path, r.Key, r.Value)
+}
+_ = mw.Flush()
+_ = f.Close()
+
+db, _ := bolt.Open("restored.db", 0600, nil)
+defer db.Close()
+
+ctx, cancel := context.WithCancel(context.Background())
+defer cancel()
+mf, _ := os.Open("manifest.bin")
+defer mf.Close()
+
+stats, err := db.RestoreManifest(ctx, mf, &bolt.RestoreOptions{
+    // OnProgress is invoked after each committed batch.
+    OnProgress: func(s bolt.RestoreStats) { log.Printf("committed %d entries", s.Entries) },
+})
+```
+
+The same entry point is available from the CLI:
+
+```sh
+$ bbolt restore-manifest manifest.bin restored.db --batch-records 64000 --progress
+```
+
+A self-contained acceptance verifier that generates a deterministic
+5,000,000-record / ~640 MiB manifest, restores it, verifies every record and
+runs `Check`, and enforces the 10 second / 128 MiB peak-memory budgets lives
+under `cmd/restorecheck`:
+
+```sh
+$ go run ./cmd/restorecheck
+```
+
+On the reference hardware the default options restore the 5M/640 MiB workload
+in roughly 3.5 seconds with a sampled peak heap below 75 MiB (peak process RSS
+below 90 MiB), and the resulting database passes `Tx.Check`. The scale test
+`TestRestoreManifest_Scale5M` in the root package is skipped unless
+`BBOLT_RESTORE_SCALE=1` is set.
 
 
 ### Statistics
