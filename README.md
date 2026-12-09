@@ -59,6 +59,7 @@ New minor versions may add additional features to the API.
       - [ForEach()](#foreach)
     - [Nested buckets](#nested-buckets)
     - [Database backups](#database-backups)
+    - [Checkpoint export](#checkpoint-export)
     - [Statistics](#statistics)
     - [Read-Only Mode](#read-only-mode)
     - [Mobile Use (iOS/Android)](#mobile-use-iosandroid)
@@ -640,6 +641,101 @@ automatically.
 
 If you want to backup to another file you can use the `Tx.CopyFile()` helper
 function.
+
+
+### Checkpoint export
+
+For an on-call tool that needs a **reopenable checkpoint of a continuously
+written database**, `DB.ExportCheckpoint` provides a cancellable, streaming
+export with an integrity digest and an explicit completion boundary. It is
+built on the same snapshot mechanism as `Tx.CopyFile` (a read-only
+transaction whose view is pinned by the freelist's read-transaction tracking),
+but unlike a one-shot file copy it:
+
+- streams the image through a fixed-size buffer (default 1 MiB) with bounded
+  memory — a 512 MiB database exports in well under a second on the reference
+  hardware with only a few MiB of additional resident memory;
+- polls the supplied `context.Context` between chunks, so cancellation (for
+  example from `SIGINT`/`SIGTERM`) aborts the export and removes every partial
+  file;
+- computes a SHA-256 digest over the exact checkpoint bytes and records it,
+  together with the snapshot transaction id, page size and image size, in a
+  JSON manifest at `<target>.manifest`;
+- publishes the image and manifest via temporary files, `fsync` and atomic
+  renames; the manifest rename is the completion marker. The target path and
+  manifest must not already exist, so an existing checkpoint is never
+  overwritten;
+- never leaves a failed or crashed attempt in a state that
+  `VerifyCheckpoint` accepts as complete: a canceled or failed export cleans
+  up its temp files, while a hard process crash can leave `*.tmp-*` files or
+  an image without a manifest that verification rejects.
+
+The checkpoint image itself is a pristine bbolt file: open it read-only with
+`bolt.Open(path, 0600, &bolt.Options{ReadOnly: true})` and all committed
+key/value pairs, buckets (including nested and empty buckets), bucket
+sequences and deletions match the export-time transaction view. Writes that
+commit concurrently after the snapshot began are not included, and source
+writes stay available for the whole export (the export takes only a read
+transaction).
+
+```go
+db, _ := bolt.Open("/var/lib/bbolt/live.db", 0600, nil)
+defer db.Close()
+
+ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+defer cancel()
+
+info, err := db.ExportCheckpoint(ctx, "/var/backups/live-2026-12-10.db", &bolt.CheckpointOptions{
+    // BufferSize bounds peak extra memory; 0 selects the 1 MiB default.
+    BufferSize: 1 << 20,
+    OnProgress: func(p bolt.CheckpointProgress) {
+        log.Printf("exported %d / %d bytes", p.BytesWritten, p.TotalBytes)
+    },
+})
+if err != nil {
+    // errors.Is(err, bolt.ErrCheckpointCanceled) for cancellation;
+    // errors.Is(err, bolt.ErrCheckpointExists) for an existing target.
+    log.Fatal(err)
+}
+log.Printf("checkpoint txid=%d sha256=%s manifest=%s", info.TxID, info.Digest, info.ManifestPath)
+
+// Later, validate a checkpoint before relying on it:
+if _, err := bolt.VerifyCheckpoint(context.Background(), info.Path); err != nil {
+    // wraps bolt.ErrCheckpointManifest or bolt.ErrCheckpointDigest
+    log.Fatal(err)
+}
+```
+
+The same entry points are available from the CLI:
+
+```sh
+$ bbolt checkpoint export /var/lib/bbolt/live.db /var/backups/live.db
+checkpoint exported: /var/backups/live.db
+manifest:           /var/backups/live.db.manifest
+source txid:        9
+image bytes:        525328384 (501.0 MiB)
+digest (sha256):     dc333d76c092b69b1d7f8cdc935ba0e25f81ccbad2bcfe2f52e7fb4172ff2b95
+
+$ bbolt checkpoint verify /var/backups/live.db
+OK: /var/backups/live.db
+```
+
+The CLI installs signal handlers, so `SIGINT`/`SIGTERM` cancels the export and
+cleans up partial files. A self-contained acceptance verifier that builds a
+deterministic ~512 MiB database, exports it, verifies the digest and runs
+`Tx.Check`, and enforces the 10 second / 32 MiB budgets lives under
+`cmd/checkpointcheck`:
+
+```sh
+$ go run ./cmd/checkpointcheck
+```
+
+The scale test `TestExportCheckpoint_Performance512MiB` (in the root package)
+performs the same 512 MiB / 10 s / 32 MiB acceptance check in a re-exec'd
+subprocess and is skipped unless `BBOLT_CHECKPOINT_SCALE=1` is set. The
+regular test suite covers snapshot equivalence under concurrent writes,
+cancellation, the target-exists guard, digest/manifest corruption and
+SIGKILL crash recovery.
 
 
 ### Statistics
